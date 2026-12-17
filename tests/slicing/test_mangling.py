@@ -49,7 +49,6 @@ class TestNameMangling(TestSlicing):
         )
         return
 
-    @pytest.mark.xfail
     def test_name_mangling_05(
         self, filenames: List[str] = ["name_mangling-05"]
     ) -> None:
@@ -57,8 +56,8 @@ class TestNameMangling(TestSlicing):
             srcs=[("getenv", None)],
             snks=[("system", 1)],
             call_chains=[
-                ["MyStruct::my_func", "_GLOBAL__sub_I__ZN8MyStruct3cmdE"],
-                ["MyClass::my_func", "_GLOBAL__sub_I__ZN8MyStruct3cmdE"],
+                ["MyStruct::my_func", "main", "_GLOBAL__sub_I__ZN8MyStruct3cmdE"],
+                ["MyClass::my_func", "main", "_GLOBAL__sub_I__ZN8MyStruct3cmdE"],
             ],
             filenames=filenames,
         )

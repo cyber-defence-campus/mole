@@ -6,7 +6,7 @@ from mole.common.helper.variable import VariableHelper
 from mole.common.log import Logger
 from mole.core.call import MediumLevelILCallTracker
 from mole.core.graph import MediumLevelILFunctionGraph, MediumLevelILInstructionGraph
-from typing import Callable, Set
+from typing import cast, Callable, Dict, FrozenSet, Iterable, List, Set, Tuple
 import binaryninja as bn
 import os
 
@@ -38,30 +38,88 @@ class MediumLevelILBackwardSlicer:
         self._call_tracker: MediumLevelILCallTracker = MediumLevelILCallTracker()
         return
 
-    def __pop_func_and_slice_reached_params(
+    def __pop_func_and_slice_in_caller(
         self,
         inst: bn.MediumLevelILCallSsa
         | bn.MediumLevelILCallUntypedSsa
         | bn.MediumLevelILTailcallSsa
-        | bn.MediumLevelILTailcallUntypedSsa,
+        | bn.MediumLevelILTailcallUntypedSsa
+        | None = None,
     ) -> None:
         """
         This method pops the current call frame from the top of the call stack and continues slicing
-        the reached parameters.
+        the reached parameters and the memory of the reached load instructions if `inst` is not
+        `None`.
         """
         # Get call level of the current call frame
         call_level = self._call_tracker.get_call_level()
         # Pop current call frame from the top of the call stack and retrieve its reached parameters
-        param_idxs = self._call_tracker.pop_func()
-        # Slice all parameters if maximum call level was reached
-        if self._max_call_level >= 0 and abs(call_level) > self._max_call_level:
-            for param in inst.params:
-                self._slice_backwards(param)
-        # Slice reached parameters if maximum call level was not reached
-        else:
-            for param_idx in param_idxs:
-                self._slice_backwards(inst.params[param_idx - 1])
+        # and load instructions
+        param_idxs, load_insts = self._call_tracker.pop_func()
+        # Slice parameters
+        if inst is not None:
+            # Slice all parameters if maximum call level was reached
+            if self._max_call_level >= 0 and abs(call_level) > self._max_call_level:
+                for param in inst.params:
+                    self._slice_backwards(param)
+            # Slice reached parameters if maximum call level was not reached
+            else:
+                for param_idx in param_idxs:
+                    self._slice_backwards(inst.params[param_idx - 1])
+            # Slice memory of reached load instructions in the caller
+            for load_inst in load_insts:
+                load_inst_info = InstructionHelper.get_inst_info(load_inst, False)
+                call_inst_info = InstructionHelper.get_inst_info(inst, False)
+                self.log.debug(
+                    self._tag,
+                    f"Follow memory loaded by '{load_inst_info:s}' in specific caller '{call_inst_info:s}'",
+                )
+                self._slice_load_caller_mem_definitions(load_inst, inst)
         return
+
+    @staticmethod
+    def _get_read_range(
+        ssa_var: bn.SSAVariable, inst: bn.MediumLevelILInstruction
+    ) -> Tuple[int, int]:
+        """
+        This method returns the byte range `(offset, size)` of `ssa_var` read by instruction `inst`.
+        The offset is 0 if `inst` has no offset. The size falls back to the width of `ssa_var` if
+        `inst` has no size, and to a single byte if `ssa_var` has no type either (i.e. only the
+        byte at the offset is considered read).
+        """
+        offset = getattr(inst, "offset", 0)
+        if inst.size > 0:
+            size = inst.size
+        elif ssa_var.var.type is not None and ssa_var.var.type.width > 0:
+            size = ssa_var.var.type.width
+        else:
+            size = 1
+        return offset, size
+
+    @staticmethod
+    def _get_params_info(param_idxs: Set[int]) -> str:
+        """
+        This method returns the parameter indices `param_idxs` as a string for logging (e.g.
+        `parameter 1` or `parameters 1, 3`).
+        """
+        params_info = "parameter " if len(param_idxs) == 1 else "parameters "
+        return params_info + ", ".join(map(str, sorted(param_idxs)))
+
+    def _is_mem_def_inst_followed_before(
+        self, mem_def_inst: bn.MediumLevelILInstruction
+    ) -> bool:
+        """
+        This method returns whether the memory defining instruction `mem_def_inst` was followed
+        before in the current call frame (and if so, logs that it is not followed again).
+        """
+        if not self._call_tracker.is_in_current_mem_def_insts(mem_def_inst):
+            return False
+        mem_def_inst_info = InstructionHelper.get_inst_info(mem_def_inst, False)
+        self.log.debug(
+            self._tag,
+            f"Do not follow instruction '{mem_def_inst_info:s}' since followed before in the current call frame",
+        )
+        return True
 
     def _slice_ssa_var_mem_definition(
         self,
@@ -71,29 +129,28 @@ class MediumLevelILBackwardSlicer:
     ) -> bool:
         """
         This method matches the memory defining instruction `mem_def_inst` against the following
-        cases:
-        - If `mem_def_inst` is an assignment to an alias of `ssa_var`, slice its source
-        - If `mem_def_inst` is an assignment to an aliased field of `ssa_var`, slice its source
-        - If `mem_def_inst` is a call using a pointer to `ssa_var` as parameter, slice the call
-        The method returns whether slicing proceeded at `mem_def_inst` or not.
+        cases, where `inst` is the instruction being sliced that reads `ssa_var` (e.g. a
+        `MediumLevelILVarAliasedField` reading `ssa_var` at some offset):
+        - If `mem_def_inst` is an assignment to the aliased variable underlying `ssa_var`, slice it
+        - If `mem_def_inst` is an assignment to a field of the aliased variable underlying
+          `ssa_var` that overlaps the bytes read by `inst`, slice it
+        - If `mem_def_inst` is a call having a parameter that possibly writes `ssa_var`, slice the
+          call. This is the case if `ssa_var` is aliased and the parameter points to it (e.g.
+          `&ssa_var`), or if `ssa_var` is a pointer and the parameter holds the same pointer value
+          (i.e. the callee can write the memory `ssa_var` points to)
+        A matching `mem_def_inst` that was followed before in the current call frame is not sliced
+        again. The method returns whether `mem_def_inst` matches (i.e. slicing proceeded or
+        proceeded before at `mem_def_inst`) or not.
         """
         followed = False
         ssa_var_info = VariableHelper.get_ssavar_info(ssa_var)
-        # Ensure memory defining instruction has not yet been followed in the current call frame
         mem_def_inst_info = InstructionHelper.get_inst_info(mem_def_inst, False)
-        if self._call_tracker.is_in_current_mem_def_insts(mem_def_inst):
-            self.log.debug(
-                self._tag,
-                f"Do not follow instruction '{mem_def_inst_info:s}' since followed before in the current call frame",
-            )
-            return followed
         # Match memory defining instruction
         match mem_def_inst:
-            # Slice the source of assignments having an alias of `ssa_var` as destination
+            # Assignment to aliased variable underlying `ssa_var` -> slice assignment instruction
             case bn.MediumLevelILSetVarAliased(
                 prev=prev_ssa_var,
                 dest=dest_ssa_var,
-                src=src_inst,
             ):
                 if (
                     prev_ssa_var.var == dest_ssa_var.var == ssa_var.var
@@ -101,35 +158,42 @@ class MediumLevelILBackwardSlicer:
                     == dest_ssa_var.version
                     <= ssa_var.version
                 ):
-                    self.log.debug(
-                        self._tag,
-                        f"Follow source of instruction '{mem_def_inst_info:s}' since it writes to an alias of '{ssa_var_info:s}'",
-                    )
-                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                    self._slice_backwards(src_inst)
+                    if not self._is_mem_def_inst_followed_before(mem_def_inst):
+                        self.log.debug(
+                            self._tag,
+                            f"Follow instruction '{mem_def_inst_info:s}' since it writes aliased variable '{ssa_var_info:s}'",
+                        )
+                        self._call_tracker.push_mem_def_inst(mem_def_inst)
+                        self._slice_backwards(mem_def_inst)
                     followed = True
-            # Slice the source of assignments having an aliased field of `ssa_var` as destination
+            # Assignment to field of aliased variable underlying `ssa_var` -> slice assignment
+            # instruction
             case bn.MediumLevelILSetVarAliasedField(
                 prev=prev_ssa_var,
                 dest=dest_ssa_var,
                 offset=dest_offset,
-                src=src_inst,
+                size=dest_size,
             ):
+                # Byte range of `ssa_var` read by `inst`
+                read_offset, read_size = self._get_read_range(ssa_var, inst)
                 if (
                     prev_ssa_var.var == dest_ssa_var.var == ssa_var.var
                     and prev_ssa_var.version + 1
                     == dest_ssa_var.version
                     <= ssa_var.version
-                    and dest_offset == getattr(inst, "offset", 0)
+                    # Ensure byte ranges `[offset, offset + size)` intersect
+                    and dest_offset < read_offset + read_size
+                    and read_offset < dest_offset + dest_size
                 ):
-                    self.log.debug(
-                        self._tag,
-                        f"Follow source of instruction '{mem_def_inst_info:s}' since it writes to an alias of '{ssa_var_info:s}:{dest_offset:d}'",
-                    )
-                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                    self._slice_backwards(src_inst)
+                    if not self._is_mem_def_inst_followed_before(mem_def_inst):
+                        self.log.debug(
+                            self._tag,
+                            f"Follow instruction '{mem_def_inst_info:s}' since it writes bytes [{dest_offset:d}, {dest_offset + dest_size:d}) of aliased variable '{ssa_var_info:s}' overlapping [{read_offset:d}, {read_offset + read_size:d})",
+                        )
+                        self._call_tracker.push_mem_def_inst(mem_def_inst)
+                        self._slice_backwards(mem_def_inst)
                     followed = True
-            # Slice calls having a pointer to `ssa_var` as parameter
+            # Call with a parameter possibly writing `ssa_var` -> slice call instruction
             case (
                 bn.MediumLevelILCallSsa(params=params)
                 | bn.MediumLevelILCallUntypedSsa(params=params)
@@ -142,41 +206,58 @@ class MediumLevelILBackwardSlicer:
                 call_offset: int = 0
                 for param_idx, param_inst in enumerate(params, start=1):
                     match param_inst:
-                        # Parameter is a variable
+                        # Parameter is a variable: follow parameter if it points to `ssa_var` or
+                        # holds the same pointer value as `ssa_var`
                         case bn.MediumLevelILVarSsa(var=param_ssa_var):
                             # Get pointers in the current function
                             out_params = self._call_tracker.get_out_params()
                             ptr_map = FunctionHelper.get_ptr_map(
                                 param_inst.function, out_params
                             )
-                            # Get pointer instructions for `ssa_var` and `param_ssa_var`
-                            ptr_inst_ssa_var, ptr_offset_ssa_var = ptr_map.get(
-                                ssa_var, (None, 0)
-                            )
+                            # Get pointer instruction for `param_ssa_var`
                             ptr_inst_param_ssa_var, ptr_offset_param_ssa_var = (
                                 ptr_map.get(param_ssa_var, (None, 0))
                             )
-                            # Ensure valid pointer instructions and equal offsets
-                            if (
-                                ptr_inst_ssa_var is None
-                                or ptr_inst_param_ssa_var is None
-                                or ptr_offset_ssa_var != ptr_offset_param_ssa_var
-                            ):
+                            if ptr_inst_param_ssa_var is None:
                                 continue
-                            # Follow parameter if pointer instructions are equivalent
-                            if InstructionHelper.is_ptr_equivalent(
-                                ptr_inst_ssa_var, ptr_inst_param_ssa_var
-                            ):
-                                if param_idx not in call_params:
-                                    call_params.add(param_idx)
-                                    call_inst = ptr_inst_param_ssa_var
-                                    call_offset = ptr_offset_param_ssa_var
-                        # Parameter is the address of a variable
+                            # `ssa_var` is aliased: follow parameter if it points to `ssa_var`
+                            # (e.g. `ssa_var` is `size#2` and the call is `f(rdi#1)` with
+                            # `rdi#1 = &size`)
+                            if ssa_var.var in param_inst.function.aliased_vars:
+                                ptr_addr = InstructionHelper.get_ptr_value_addr(
+                                    ptr_inst_param_ssa_var
+                                )
+                                follow = (
+                                    ptr_addr is not None
+                                    and isinstance(ptr_addr[0], bn.HighLevelILVar)
+                                    and ptr_addr[0].var == ssa_var.var
+                                    and ptr_addr[1] + ptr_offset_param_ssa_var
+                                    in (0, getattr(inst, "offset", 0))
+                                )
+                            # `ssa_var` is a pointer: follow parameter if it holds the same
+                            # pointer value (e.g. `ssa_var` is `p#2` and the call is `f(rdi#1)`
+                            # with `rdi#1 = p#2`)
+                            else:
+                                ptr_inst_ssa_var, ptr_offset_ssa_var = ptr_map.get(
+                                    ssa_var, (None, 0)
+                                )
+                                follow = (
+                                    ptr_inst_ssa_var is not None
+                                    and ptr_offset_ssa_var == ptr_offset_param_ssa_var
+                                    and InstructionHelper.is_value_equivalent(
+                                        ptr_inst_ssa_var, ptr_inst_param_ssa_var
+                                    )
+                                )
+                            if follow:
+                                call_params.add(param_idx)
+                                call_inst = ptr_inst_param_ssa_var
+                                call_offset = ptr_offset_param_ssa_var
+                        # Parameter is the address of `ssa_var`: follow parameter
                         case bn.MediumLevelILAddressOf(src=param_var):
                             if ssa_var.var == param_var:
-                                if param_idx not in call_params:
-                                    call_params.add(param_idx)
-                        # Parameter is the address of a variable with an offset
+                                call_params.add(param_idx)
+                        # Parameter is the address of a field of `ssa_var`: follow parameter if the
+                        # field offset matches the offset read by `inst`
                         case bn.MediumLevelILAddressOfField(
                             src=param_var, offset=param_offset
                         ):
@@ -184,77 +265,519 @@ class MediumLevelILBackwardSlicer:
                                 ssa_var.var == param_var
                                 and getattr(inst, "offset", 0) == param_offset
                             ):
-                                if param_idx not in call_params:
-                                    call_params.add(param_idx)
+                                call_params.add(param_idx)
                 # Slice the call instruction if we need to follow any parameter
-                if call_params:
+                if call_params and not self._is_mem_def_inst_followed_before(
+                    mem_def_inst
+                ):
                     hlil_inst_str = (
-                        f" (HLIL: {str(call_inst):s}{call_offset:+d}) "
+                        f" (HLIL: {str(call_inst):s}{call_offset:+d})"
                         if call_inst is not None
                         else ""
                     )
-                    params_str = (
-                        "parameter " if len(call_params) == 1 else "parameters "
-                    )
-                    params_str += ", ".join(map(str, sorted(call_params)))
+                    params_info = self._get_params_info(call_params)
                     self.log.debug(
                         self._tag,
-                        f"Follow call instruction '{mem_def_inst_info:s}' since it uses {ssa_var_info:s}{hlil_inst_str:s} in {params_str:s}",
+                        f"Follow call instruction '{mem_def_inst_info:s}' since it uses '{ssa_var_info:s}'{hlil_inst_str:s} in {params_info:s}",
                     )
                     self._call_tracker.push_mem_def_inst(mem_def_inst)
                     self._slice_backwards(mem_def_inst, call_params)
-                    followed = True
+                followed = bool(call_params)
         return followed
+
+    def _walk_ssa_mem_definitions(
+        self,
+        func: bn.MediumLevelILFunction,
+        mem_versions: Iterable[int],
+        read_bytes: Set[int],
+        visit: Callable[[bn.MediumLevelILInstruction], Set[int]],
+    ) -> bool:
+        """
+        This method walks the SSA memory chain of function `func` backwards from the memory versions
+        `mem_versions`. Each (non-phi) memory defining instruction is passed once to `visit`, which
+        slices it if relevant and returns the bytes in `read_bytes` it defines. A path ends once its
+        bytes in `read_bytes` are fully defined; at a mem phi-node, each source memory version is
+        walked as a separate path. The method returns whether some path reached the entry of `func`
+        (or the maximum memory slice depth) with bytes in `read_bytes` undefined.
+        """
+        # Whether some path reached the entry with bytes undefined (return value)
+        undef_at_entry = False
+        # Undefined bytes each memory version was visited with
+        visited: Dict[int, Set[int]] = {}
+        # Bytes defined by each visited memory defining instruction
+        def_bytes: Dict[bn.MediumLevelILInstruction, Set[int]] = {}
+        # Memory versions to visit with the bytes still undefined on their path (initially all)
+        queue: deque[Tuple[int, Set[int]]] = deque(
+            (mem_version, read_bytes) for mem_version in mem_versions
+        )
+        while queue:
+            mem_version, undef_bytes = queue.popleft()
+            # Ignore memory version if visited before with (at least) these undefined bytes
+            if undef_bytes <= visited.get(mem_version, set()):
+                continue
+            # Stop at the maximum memory slice depth (counts as reaching the entry)
+            if (
+                self._max_memory_slice_depth >= 0
+                and len(visited) >= self._max_memory_slice_depth
+            ):
+                undef_at_entry = True
+                break
+            visited[mem_version] = visited.get(mem_version, set()) | undef_bytes
+            mem_def_inst = func.get_ssa_memory_definition(mem_version)
+            match mem_def_inst:
+                # Path reached the entry of `func` (memory version not defined within it)
+                case None:
+                    undef_at_entry = True
+                # Mem phi-node: walk each source memory version as a separate path
+                case bn.MediumLevelILMemPhi(src_memory=src_memory_versions):
+                    queue.extend(
+                        (src_memory_version, undef_bytes)
+                        for src_memory_version in src_memory_versions
+                    )
+                # Visit memory defining instruction and continue with the still undefined bytes
+                case _:
+                    # Visit (and possibly slice) each instruction only once, even on multiple paths
+                    if mem_def_inst not in def_bytes:
+                        def_bytes[mem_def_inst] = visit(mem_def_inst)
+                    # Continue with the previous memory version unless all bytes are defined
+                    undef_bytes = undef_bytes - def_bytes[mem_def_inst]
+                    if undef_bytes:
+                        queue.append((mem_def_inst.ssa_memory_version, undef_bytes))
+        return undef_at_entry
 
     def _slice_ssa_var_mem_definitions(
         self, ssa_var: bn.SSAVariable, inst: bn.MediumLevelILInstruction
     ) -> bool:
         """
-        This method determines all instructions in the function `inst.function` that define the
-        memory version `inst.ssa_memory_version`. It then iterates these instructions by decreasing
-        memory version order and slices the first one that uses `ssa_var`.
+        This method walks the SSA memory chain of the function `inst.function` backwards from
+        `inst.ssa_memory_version` and slices the instructions possibly defining `ssa_var`. Each
+        path through mem phi-nodes ends once the bytes read by `inst` are fully defined on it.
+        Calls only possibly write `ssa_var` (through pointer parameters) and field assignments may
+        only partially write the bytes read by `inst`, so slicing continues past them.
         """
+        # Bytes of `ssa_var` read by `inst` that must be defined before slicing stops
+        read_offset, read_size = self._get_read_range(ssa_var, inst)
+        read_bytes = set(range(read_offset, read_offset + read_size))
+        # Whether any memory defining instruction was sliced
         followed = False
-        # Get instructions defining the memory version of `inst`
-        mem_def_insts = FunctionHelper.get_ssa_memory_definitions(
-            inst.function, inst.ssa_memory_version, self._max_memory_slice_depth
-        )
-        # Iterate memory defining instructions
-        i = 0
-        while i < len(mem_def_insts):
-            mem_def_inst = mem_def_insts[i]
+
+        # Slice `mem_def_inst` and return the bytes in `read_bytes` it defines (calls define none)
+        def visit(mem_def_inst: bn.MediumLevelILInstruction) -> Set[int]:
+            nonlocal followed
+            if not self._slice_ssa_var_mem_definition(ssa_var, inst, mem_def_inst):
+                return set()
+            followed = True
             match mem_def_inst:
-                # If the memory can be defined by multiple instructions (mem phi-node), try to following all of them
-                case bn.MediumLevelILMemPhi(src_memory=src_memory_versions):
-                    processed_cnt = 0
-                    for j, src_memory_version in enumerate(
-                        src_memory_versions, start=1
-                    ):
-                        if i + j >= len(mem_def_insts):
-                            break
-                        if (
-                            mem_def_insts[i + j].ssa_memory_version_after
-                            != src_memory_version
-                        ):
-                            break
-                        if self._slice_ssa_var_mem_definition(
-                            ssa_var, inst, mem_def_insts[i + j]
-                        ):
-                            followed = True
-                        processed_cnt += 1
-                    if followed:
-                        break
-                    else:
-                        i += processed_cnt
-                # Try to follow the memory defining instruction
-                case _:
-                    followed = self._slice_ssa_var_mem_definition(
-                        ssa_var, inst, mem_def_inst
-                    )
-                    if followed:
-                        break
-            i += 1
+                case bn.MediumLevelILSetVarAliased():
+                    return read_bytes
+                case bn.MediumLevelILSetVarAliasedField(offset=offset, size=size):
+                    return read_bytes & set(range(offset, offset + size))
+            return set()
+
+        self._walk_ssa_mem_definitions(
+            inst.function, [inst.ssa_memory_version], read_bytes, visit
+        )
         return followed
+
+    def _slice_store_chain(
+        self,
+        load_inst: bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa,
+        store_chain: Tuple[bn.MediumLevelILInstruction, ...],
+    ) -> None:
+        """
+        This method slices the store instruction at the end of `store_chain`, which may define the
+        memory loaded by `load_inst`. All other instructions in `store_chain` are calls, each into
+        the function of the next instruction. The first instruction is in the function of the
+        current call frame. For each call, a call frame is pushed for the called function. When
+        returning from it, the arguments of the call are sliced for each parameter that was reached.
+        """
+        mem_def_inst, *rest = store_chain
+        mem_def_inst_info = InstructionHelper.get_inst_info(mem_def_inst, False)
+        # Follow the store instruction
+        if not rest:
+            load_inst_info = InstructionHelper.get_inst_info(load_inst, False)
+            self.log.debug(
+                self._tag,
+                f"Follow store instruction '{mem_def_inst_info:s}' since it may define the memory loaded by '{load_inst_info:s}'",
+            )
+            self._call_tracker.push_mem_def_inst(mem_def_inst)
+            self._slice_backwards(mem_def_inst)
+            return
+        # Follow the call into the function of the next instruction
+        call_inst = cast(
+            bn.MediumLevelILCallSsa
+            | bn.MediumLevelILCallUntypedSsa
+            | bn.MediumLevelILTailcallSsa
+            | bn.MediumLevelILTailcallUntypedSsa,
+            mem_def_inst,
+        )
+        self._call_tracker.push_inst(call_inst)
+        recursion = self._call_tracker.push_func(to_inst=rest[0])
+        if recursion:
+            self.log.debug(
+                self._tag,
+                f"Do not follow call instruction '{mem_def_inst_info:s}' since recursion detected",
+            )
+        else:
+            self._slice_store_chain(load_inst, tuple(rest))
+        # Pop called function and follow the reached parameters
+        self.__pop_func_and_slice_in_caller(call_inst)
+        self._call_tracker.pop_inst()
+        return
+
+    def _slice_load_ptr_call(
+        self,
+        load_inst: bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa,
+        call_inst: bn.MediumLevelILCallSsa
+        | bn.MediumLevelILCallUntypedSsa
+        | bn.MediumLevelILTailcallSsa
+        | bn.MediumLevelILTailcallUntypedSsa,
+        call_params: Set[int],
+    ) -> None:
+        """
+        This method slices the call instruction `call_inst` (may-def), which gets a pointer into the
+        memory object loaded by `load_inst` in the parameters `call_params` (see
+        `InstructionHelper.get_load_ptr_params`), since the callee may write the loaded memory
+        through them. Slicing then proceeds in the callee at the instructions writing these output
+        parameters.
+        """
+        call_inst_info = InstructionHelper.get_inst_info(call_inst, False)
+        load_inst_info = InstructionHelper.get_inst_info(load_inst, False)
+        params_info = self._get_params_info(call_params)
+        self.log.debug(
+            self._tag,
+            f"Follow call instruction '{call_inst_info:s}' since it may write the memory loaded by '{load_inst_info:s}' through {params_info:s}",
+        )
+        self._call_tracker.push_mem_def_inst(call_inst)
+        self._slice_backwards(call_inst, call_params)
+        return
+
+    def _get_load_writer_callee(
+        self,
+        call_inst: bn.MediumLevelILCallSsa
+        | bn.MediumLevelILCallUntypedSsa
+        | bn.MediumLevelILTailcallSsa
+        | bn.MediumLevelILTailcallUntypedSsa,
+        writer_funcs: FrozenSet[bn.Function],
+        may_write: Dict[bn.Function, bool],
+    ) -> bn.Function | None:
+        """
+        This method returns the callee of the direct call `call_inst` if it is or (transitively)
+        calls a function in `writer_funcs`, i.e. if it may write the loaded memory. Otherwise
+        (including for indirect calls), it returns `None`. `may_write` caches the result per callee.
+        """
+        match call_inst.dest:
+            case (
+                bn.MediumLevelILConstPtr(constant=func_addr)
+                | bn.MediumLevelILImport(constant=func_addr)
+            ):
+                func = self.bv.get_function_at(func_addr)
+                if func is None:
+                    return None
+                if func not in may_write:
+                    may_write[func] = any(
+                        func == writer_func or FunctionHelper.calls(func, writer_func)
+                        for writer_func in writer_funcs
+                    )
+                if may_write[func]:
+                    return func
+        return None
+
+    def _get_load_store_chains(
+        self,
+        load_inst: bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa,
+        func: bn.Function,
+        visiting: Set[bn.Function],
+        writer_funcs: FrozenSet[bn.Function],
+        may_write: Dict[bn.Function, bool],
+    ) -> List[Tuple[bn.MediumLevelILInstruction, ...]]:
+        """
+        This method returns the store chains of the stores reached from `func` that may define the
+        memory loaded by `load_inst` when `func` returns, without descending into the functions in
+        `visiting` (the current call path). A store chain is a tuple of calls leading to a store
+        (see `_slice_store_chain`). The SSA memory chain of `func` is walked backwards from its
+        return instructions: an overlapping store is a must-def and ends its path, and calls into
+        callees that (transitively) write the loaded memory are followed into the callee.
+        """
+        # Store chains to the stores that may define the loaded memory (return value)
+        store_chains: List[Tuple[bn.MediumLevelILInstruction, ...]] = []
+        # MLIL SSA form of `func`
+        mlil_func = func.mlil.ssa_form if func.mlil is not None else None
+        if mlil_func is None:
+            return store_chains
+        # Bytes loaded by `load_inst`
+        read_bytes = set(range(load_inst.size))
+
+        # Collect overlapping stores (must-defs) and store chains through writing callees (may-defs)
+        def visit(mem_def_inst: bn.MediumLevelILInstruction) -> Set[int]:
+            match mem_def_inst:
+                # Overlapping store is a must-def (collected as store chain of its own)
+                case bn.MediumLevelILStoreSsa() | bn.MediumLevelILStoreStructSsa():
+                    if InstructionHelper.is_load_store_overlapping(
+                        load_inst, mem_def_inst
+                    ):
+                        store_chains.append((mem_def_inst,))
+                        return read_bytes
+                # Call into a callee writing the loaded memory is a may-def (its store chains are
+                # collected with the call prepended, unless the callee is on the current call path)
+                case (
+                    bn.MediumLevelILCallSsa()
+                    | bn.MediumLevelILCallUntypedSsa()
+                    | bn.MediumLevelILTailcallSsa()
+                    | bn.MediumLevelILTailcallUntypedSsa()
+                ):
+                    callee = self._get_load_writer_callee(
+                        mem_def_inst, writer_funcs, may_write
+                    )
+                    if callee is not None and callee not in visiting:
+                        store_chains.extend(
+                            (mem_def_inst, *store_chain)
+                            for store_chain in self._get_load_store_chains(
+                                load_inst,
+                                callee,
+                                visiting | {callee},
+                                writer_funcs,
+                                may_write,
+                            )
+                        )
+            return set()
+
+        # Memory versions at the return instructions of `func`
+        ret_mem_versions = [
+            ret_inst.ssa_memory_version
+            for ret_inst in FunctionHelper.get_mlil_return_insts(mlil_func)
+        ]
+        # Walk the memory chain backwards from all return instructions to collect the store chains
+        self._walk_ssa_mem_definitions(mlil_func, ret_mem_versions, read_bytes, visit)
+        return store_chains
+
+    def _walk_load_mem_definitions(
+        self,
+        load_inst: bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa,
+        func: bn.MediumLevelILFunction,
+        mem_versions: Iterable[int],
+    ) -> bool:
+        """
+        This method walks the SSA memory chain of function `func` backwards from the memory versions
+        `mem_versions` and slices the instructions possibly defining the memory loaded by
+        `load_inst` (a load or struct load):
+        - Stores (or struct stores) overlapping the loaded memory are must-defs, i.e. they end the
+          path through the SSA memory chain they are on
+        - Calls into callees that (transitively) write the loaded memory are may-defs (only possible
+          for loads from a constant global address), as are calls getting a pointer into the loaded
+          memory object
+        The method returns whether some path reached the entry of `func` (or the maximum memory
+        slice depth) without a must-def.
+        """
+        # Bytes loaded by `load_inst`
+        read_bytes = set(range(load_inst.size))
+        # Functions writing the loaded memory (only for loads from a constant global address)
+        writer_funcs = InstructionHelper.get_load_writer_funcs(load_inst)
+        # Cache of whether a callee is or (transitively) calls a function in `writer_funcs`
+        may_write: Dict[bn.Function, bool] = {}
+
+        # Slice stores (must-defs) and calls (may-defs) possibly defining the loaded memory
+        def visit(mem_def_inst: bn.MediumLevelILInstruction) -> Set[int]:
+            match mem_def_inst:
+                # Overlapping store is a must-def (even if followed before)
+                case bn.MediumLevelILStoreSsa() | bn.MediumLevelILStoreStructSsa():
+                    if InstructionHelper.is_load_store_overlapping(
+                        load_inst, mem_def_inst
+                    ):
+                        if not self._is_mem_def_inst_followed_before(mem_def_inst):
+                            mem_def_inst_info = InstructionHelper.get_inst_info(
+                                mem_def_inst, False
+                            )
+                            load_inst_info = InstructionHelper.get_inst_info(
+                                load_inst, False
+                            )
+                            self.log.debug(
+                                self._tag,
+                                f"Follow store instruction '{mem_def_inst_info:s}' since it overlaps the memory loaded by '{load_inst_info:s}'",
+                            )
+                            self._call_tracker.push_mem_def_inst(mem_def_inst)
+                            self._slice_backwards(mem_def_inst)
+                        return read_bytes
+                # Call possibly writing the loaded memory is a may-def (not sliced again if followed
+                # before)
+                case (
+                    bn.MediumLevelILCallSsa()
+                    | bn.MediumLevelILCallUntypedSsa()
+                    | bn.MediumLevelILTailcallSsa()
+                    | bn.MediumLevelILTailcallUntypedSsa()
+                ):
+                    # Callee if it (transitively) writes the loaded memory
+                    callee = self._get_load_writer_callee(
+                        mem_def_inst, writer_funcs, may_write
+                    )
+                    # Store chains to the stores through the callee that may define the loaded
+                    # memory
+                    store_chains = (
+                        self._get_load_store_chains(
+                            load_inst,
+                            callee,
+                            {func.source_function, callee},
+                            writer_funcs,
+                            may_write,
+                        )
+                        if callee is not None
+                        else []
+                    )
+                    # Parameters through which the callee may write the loaded memory
+                    call_params = InstructionHelper.get_load_ptr_params(
+                        load_inst, mem_def_inst
+                    )
+                    # Slice relevant call unless followed before
+                    if (
+                        store_chains or call_params
+                    ) and not self._is_mem_def_inst_followed_before(mem_def_inst):
+                        for store_chain in store_chains:
+                            self._slice_store_chain(
+                                load_inst, (mem_def_inst, *store_chain)
+                            )
+                        if call_params:
+                            self._slice_load_ptr_call(
+                                load_inst, mem_def_inst, call_params
+                            )
+            return set()
+
+        # Walk the memory chain and return whether some path reached the entry without a must-def
+        return self._walk_ssa_mem_definitions(func, mem_versions, read_bytes, visit)
+
+    def _slice_load_caller_mem_definitions(
+        self,
+        load_inst: bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa,
+        call_inst: bn.MediumLevelILCallSsa
+        | bn.MediumLevelILCallUntypedSsa
+        | bn.MediumLevelILTailcallSsa
+        | bn.MediumLevelILTailcallUntypedSsa,
+    ) -> None:
+        """
+        This method follows the memory loaded by `load_inst` (from a constant global address) in the
+        caller containing `call_inst`, by walking the caller's SSA memory chain backwards from
+        `call_inst`. If some path reaches the caller's entry without a must-def, the loaded memory
+        is followed further up the call graph (see `_slice_load_entry_mem_definitions`).
+        """
+        if self._walk_load_mem_definitions(
+            load_inst, call_inst.function, [call_inst.ssa_memory_version]
+        ):
+            self._slice_load_entry_mem_definitions(load_inst, call_inst.function)
+        return
+
+    def _slice_load_entry_mem_definitions(
+        self,
+        load_inst: bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa,
+        func: bn.MediumLevelILFunction,
+    ) -> None:
+        """
+        This method follows the memory loaded by `load_inst` (from a constant global address) to the
+        callers of function `func`, since some path reached its entry without a must-def. Like a
+        parameter, the loaded memory is followed in the specific caller if `func` was entered from
+        a call (going down the call graph), and in all possible callers otherwise. If `func` has no
+        callers, stores in functions not (transitively) called by `func` (e.g. static initializers)
+        are sliced as may-defs.
+        """
+        load_inst_info = InstructionHelper.get_inst_info(load_inst, False)
+        # Follow the loaded memory in the specific caller later
+        if self._call_tracker.is_going_downwards():
+            self.log.debug(
+                self._tag,
+                f"Follow memory loaded by '{load_inst_info:s}' when going back to specific caller",
+            )
+            self._call_tracker.add_hit_load_inst(load_inst)
+            return
+        # Follow the loaded memory to all possible callers
+        call_insts = FunctionHelper.get_mlil_direct_call_insts(
+            func
+        ) | FunctionHelper.get_mlil_indirect_call_insts(func)
+        for call_inst in call_insts:
+            call_inst_info = InstructionHelper.get_inst_info(call_inst, False)
+            recursion = self._call_tracker.push_func(
+                to_inst=call_inst, downwards=False, param_idx=0
+            )
+            if recursion:
+                self.log.debug(
+                    self._tag,
+                    f"Do not follow memory loaded by '{load_inst_info:s}' to possible caller '{call_inst_info:s}' since recursion detected",
+                )
+            else:
+                self.log.debug(
+                    self._tag,
+                    f"Follow memory loaded by '{load_inst_info:s}' to possible caller '{call_inst_info:s}'",
+                )
+                self._call_tracker.push_inst(call_inst)
+                self._slice_load_caller_mem_definitions(load_inst, call_inst)
+                self._call_tracker.pop_inst()
+            self._call_tracker.pop_func()
+        if call_insts:
+            return
+        # Slice stores (may-defs) in functions not (transitively) called by `func`
+        source_func = func.source_function
+        # Functions writing the loaded memory (only for loads from a constant global address)
+        writer_funcs = InstructionHelper.get_load_writer_funcs(load_inst)
+        # Cache of whether a callee is or (transitively) calls a function in `writer_funcs`
+        may_write: Dict[bn.Function, bool] = {}
+        for writer_func in sorted(writer_funcs, key=lambda f: f.start):
+            # Skip `func` and writers it calls (covered by its memory chain walk)
+            if writer_func == source_func or FunctionHelper.calls(
+                source_func, writer_func
+            ):
+                continue
+            for store_chain in self._get_load_store_chains(
+                load_inst,
+                writer_func,
+                {source_func, writer_func},
+                writer_funcs,
+                may_write,
+            ):
+                # Push writer function (not called by `func`, so the graph edge is no actual call
+                # and reached parameters are followed to its callers)
+                recursion = self._call_tracker.push_func(
+                    to_inst=store_chain[0], downwards=False, call=False
+                )
+                if recursion:
+                    self.log.debug(
+                        self._tag,
+                        f"Do not follow writer function '{writer_func.symbol.short_name:s}' since recursion detected",
+                    )
+                else:
+                    self._slice_store_chain(load_inst, store_chain)
+                self.__pop_func_and_slice_in_caller()
+        return
+
+    def _slice_load_mem_definitions(
+        self, inst: bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa
+    ) -> None:
+        """
+        This method slices the instructions possibly defining the memory loaded by `inst` in
+        `inst.function` (see `_walk_load_mem_definitions`). If some path reaches the entry of
+        `inst.function` (or the maximum memory slice depth) without a must-def:
+        - If other functions write the loaded memory (only for loads from a constant global
+          address), it is followed to the callers of `inst.function` like a parameter (see
+          `_slice_load_entry_mem_definitions`)
+        - The load source instruction is sliced
+        """
+        # Walk the current function's memory chain from the load instruction's memory version and
+        # slice the instructions possibly defining the loaded memory
+        if not self._walk_load_mem_definitions(
+            inst, inst.function, [inst.ssa_memory_version]
+        ):
+            # Return early if all paths have a must-def
+            return
+        # Get the functions writing the loaded memory (only for loads from a constant global
+        # address)
+        if InstructionHelper.get_load_writer_funcs(inst):
+            # Follow the loaded memory to callers of the current function (or, if it has none, to
+            # other functions writing it)
+            self._slice_load_entry_mem_definitions(inst, inst.function)
+        # Follow load source instruction
+        load_src_inst_info = InstructionHelper.get_inst_info(inst.src, False)
+        self.log.debug(
+            self._tag,
+            f"Follow load source instruction '{load_src_inst_info:s}' since some path reaches the function entry without a must-def",
+        )
+        self._slice_backwards(inst.src)
+        return
 
     def _slice_ssa_var_definition(
         self, ssa_var: bn.SSAVariable, inst: bn.MediumLevelILInstruction
@@ -268,9 +791,12 @@ class MediumLevelILBackwardSlicer:
         """
         followed = False
         var_info = VariableHelper.get_var_info(ssa_var.var)
-        # Slice SSA variable defining instruction if there is one
+        # Slice SSA variable defining instruction if there is one (aliased writes are left to the
+        # memory definitions below, since they may not define the bytes read by `inst`)
         inst_def = inst.function.get_ssa_var_definition(ssa_var)
-        if inst_def:
+        if inst_def and not isinstance(
+            inst_def, bn.MediumLevelILSetVarAliased | bn.MediumLevelILSetVarAliasedField
+        ):
             self._slice_backwards(inst_def)
             followed = True
         # Slice memory defining instruction if it uses the SSA variable
@@ -332,6 +858,269 @@ class MediumLevelILBackwardSlicer:
                 self._call_tracker.add_hit_param(param_idx)
         return
 
+    def _slice_const_ptr_mem_definitions(self, inst: bn.MediumLevelILConstPtr) -> None:
+        """
+        This method slices the calls defining the memory version of `inst` that have the pointer
+        `inst.constant` as parameter, given the pointer is in a writable segment.
+        """
+        constant = inst.constant
+
+        # Slice `mem_def_inst` if it is a call having the same pointer as parameter (calls define no
+        # bytes, so every path is walked to the function entry)
+        def visit(mem_def_inst: bn.MediumLevelILInstruction) -> Set[int]:
+            mem_def_inst_info = InstructionHelper.get_inst_info(mem_def_inst, False)
+            match mem_def_inst:
+                # Slice calls having the same pointer as parameter (unless followed before)
+                case (
+                    bn.MediumLevelILCallSsa(params=params)
+                    | bn.MediumLevelILCallUntypedSsa(params=params)
+                    | bn.MediumLevelILTailcallSsa(params=params)
+                    | bn.MediumLevelILTailcallUntypedSsa(params=params)
+                ):
+                    param_idxs: Set[int] = set()
+                    for param_idx, param_inst in enumerate(params, start=1):
+                        match param_inst:
+                            case bn.MediumLevelILConstPtr(constant=constant) if (
+                                constant == inst.constant
+                            ):
+                                param_idxs.add(param_idx)
+                    if param_idxs and not self._is_mem_def_inst_followed_before(
+                        mem_def_inst
+                    ):
+                        params_info = self._get_params_info(param_idxs)
+                        self.log.debug(
+                            self._tag,
+                            f"Follow call instruction '{mem_def_inst_info:s}' since it uses '0x{inst.constant:x}' in {params_info:s}",
+                        )
+                        self._call_tracker.push_mem_def_inst(mem_def_inst)
+                        self._slice_backwards(mem_def_inst, param_idxs)
+            return set()
+
+        # Ignore pointers that are in non-writable segments
+        segment = self.bv.get_segment_at(constant)
+        if segment and segment.writable:
+            self._walk_ssa_mem_definitions(
+                inst.function, [inst.ssa_memory_version], {0}, visit
+            )
+        else:
+            self.log.debug(
+                self._tag,
+                f"Do not follow pointer '0x{constant:x}' since it is in a non-writable segment",
+            )
+        return
+
+    def _slice_callee_out_param_mem_definitions(
+        self,
+        inst: bn.MediumLevelILCallSsa
+        | bn.MediumLevelILCallUntypedSsa
+        | bn.MediumLevelILTailcallSsa
+        | bn.MediumLevelILTailcallUntypedSsa,
+        dest_func: bn.MediumLevelILFunction,
+        call_params: Set[int],
+    ) -> None:
+        """
+        This method walks the SSA memory chain of the callee `dest_func` of call `inst` backwards
+        from the memory versions of all its return instructions and slices the instructions writing
+        the output parameters in `call_params` (calls define no bytes, so every path is walked to
+        the function entry).
+        """
+        dest_func_name = dest_func.source_function.symbol.short_name
+
+        def visit(mem_def_inst: bn.MediumLevelILInstruction) -> Set[int]:
+            mem_def_inst_info = InstructionHelper.get_inst_info(mem_def_inst, False)
+            # Match memory defining instruction
+            match mem_def_inst:
+                # Memory defining store instruction
+                case bn.MediumLevelILStoreSsa() | bn.MediumLevelILStoreStructSsa():
+                    # Match HLIL instruction
+                    if mem_def_inst.hlil is None:
+                        return set()
+                    hlil_mem_def_inst = mem_def_inst.hlil.ssa_form
+                    match hlil_mem_def_inst:
+                        # Memory assignment to dereferenced variable
+                        case bn.HighLevelILAssignMemSsa(
+                            dest=(
+                                bn.HighLevelILDerefSsa(
+                                    src=bn.HighLevelILVarSsa(var=dest_var)
+                                )
+                                | bn.HighLevelILDerefFieldSsa(
+                                    src=bn.HighLevelILVarSsa(var=dest_var)
+                                )
+                            )
+                        ):
+                            # Ensure we store a parameter variable of interest
+                            param_vars = list(dest_func.source_function.parameter_vars)
+                            if dest_var.var not in param_vars:
+                                return set()
+                            param_idx = param_vars.index(dest_var.var) + 1
+                            if param_idx not in call_params:
+                                return set()
+                            # Push function containing the memory
+                            # defining instruction
+                            recursion = self._call_tracker.push_func(
+                                to_inst=mem_def_inst,
+                                downwards=True,
+                                param_idx=param_idx,
+                            )
+                            # Follow the output parameter defining
+                            # instruction
+                            if not recursion:
+                                dest_var_info = VariableHelper.get_ssavar_info(dest_var)
+                                self.log.debug(
+                                    self._tag,
+                                    f"Follow instruction '{mem_def_inst_info:s}' of function '{dest_func_name:s}' since it writes the output parameter variable '{dest_var_info:s}'",
+                                )
+                                self._call_tracker.push_mem_def_inst(mem_def_inst)
+                                self._slice_backwards(mem_def_inst)
+                            # Recursion detected
+                            else:
+                                self.log.debug(
+                                    self._tag,
+                                    f"Do not follow instruction '{mem_def_inst_info:s}' of function '{dest_func_name:s}' since recursion detected",
+                                )
+                            # Pop function containing the memory
+                            # defining instruction and follow the
+                            # reached parameters
+                            self.__pop_func_and_slice_in_caller(inst)
+                # Memory defining call instruction
+                case (
+                    bn.MediumLevelILCallSsa()
+                    | bn.MediumLevelILCallUntypedSsa()
+                    | bn.MediumLevelILTailcallSsa()
+                    | bn.MediumLevelILTailcallUntypedSsa()
+                ):
+                    # Get the callee's parameter instructions
+                    mlil_param_insts = FunctionHelper.get_mlil_param_insts(dest_func)
+                    # Iterate the relevant output parameters
+                    for param_idx in call_params:
+                        # Get callee's parameter of interest
+                        if param_idx <= 0 or param_idx > len(mlil_param_insts):
+                            continue
+                        mlil_param_inst = mlil_param_insts[param_idx - 1]
+                        if mlil_param_inst is None:
+                            continue
+                        param_ssa_var = mlil_param_inst.var
+                        # Push function containing the memory defining
+                        # instruction
+                        recursion = self._call_tracker.push_func(
+                            to_inst=mem_def_inst,
+                            downwards=True,
+                            param_idx=param_idx,
+                        )
+                        # Follow the output parameter defining
+                        # instruction
+                        if not recursion:
+                            self._slice_ssa_var_mem_definition(
+                                param_ssa_var,
+                                mlil_param_inst,
+                                mem_def_inst,
+                            )
+                        # Recursion detected
+                        else:
+                            self.log.debug(
+                                self._tag,
+                                f"Do not follow instruction '{mem_def_inst_info:s}' of function '{dest_func_name:s}' since recursion detected",
+                            )
+                        # Pop function containing the memory defining
+                        # instruction and follow the reached parameters
+                        self.__pop_func_and_slice_in_caller(inst)
+            return set()
+
+        ret_mem_versions = [
+            ret_inst.ssa_memory_version
+            for ret_inst in FunctionHelper.get_mlil_return_insts(dest_func)
+        ]
+        self._walk_ssa_mem_definitions(dest_func, ret_mem_versions, {0}, visit)
+        return
+
+    def _slice_call(
+        self,
+        inst: bn.MediumLevelILCallSsa
+        | bn.MediumLevelILCallUntypedSsa
+        | bn.MediumLevelILTailcallSsa
+        | bn.MediumLevelILTailcallUntypedSsa,
+        call_params: Set[int] = set(),
+    ) -> None:
+        """
+        This method slices the call instruction `inst`. For direct calls into a function the slicer
+        can go into, slicing proceeds in the callee, either at the instructions writing the output
+        parameters in `call_params` (if the call was reached due to hitting these parameters) or at
+        all possible return instructions (otherwise). For all other calls, the parameters are
+        sliced.
+        """
+        call_level = self._call_tracker.get_call_level()
+        dest_inst = inst.dest
+        dest_inst_info = InstructionHelper.get_inst_info(dest_inst, False)
+        match dest_inst:
+            # Direct function calls
+            case (
+                bn.MediumLevelILConstPtr(constant=func_addr)
+                | bn.MediumLevelILImport(constant=func_addr)
+            ):
+                # Get destination function and its symbol
+                dest_func = self.bv.get_function_at(func_addr)
+                dest_symb = dest_func.symbol if dest_func else None
+                # Slicer cannot go into the callee (proceed with function parameters)
+                if (
+                    not dest_func
+                    or not dest_func.mlil
+                    or not dest_func.mlil.ssa_form
+                    or not dest_symb
+                    or dest_symb.type
+                    not in [
+                        bn.SymbolType.FunctionSymbol,
+                        bn.SymbolType.LibraryFunctionSymbol,
+                    ]
+                ):
+                    for param in inst.params:
+                        self._slice_backwards(param)
+                # Slicer can go into the callee
+                else:
+                    # Get callee's SSA form
+                    dest_func = dest_func.mlil.ssa_form
+                    # Proceed slicing the relevant output parameters, if we followed the call due
+                    # to reaching them
+                    if call_params:
+                        self._slice_callee_out_param_mem_definitions(
+                            inst, dest_func, call_params
+                        )
+                        return
+                    # Proceed slicing all possible return instructions, if we followed the call
+                    # due to reaching its return value
+                    for ret_inst in FunctionHelper.get_mlil_return_insts(dest_func):
+                        ret_inst_info = InstructionHelper.get_inst_info(ret_inst, False)
+                        # Push callee and proceed slicing its return instruction (if no recursion)
+                        recursion = self._call_tracker.push_func(
+                            to_inst=ret_inst,
+                            downwards=True,
+                            param_idx=0,
+                        )
+                        if recursion:
+                            self.log.debug(
+                                self._tag,
+                                f"Do not follow return instruction '{ret_inst_info:s}' of function '{dest_symb.short_name:s}' since recursion detected",
+                            )
+                        else:
+                            self.log.debug(
+                                self._tag,
+                                f"Follow return instruction '{ret_inst_info:s}' of function '{dest_symb.short_name:s}'",
+                            )
+                            self._slice_backwards(ret_inst)
+                        # Pop function containing the return instruction and follow the reached
+                        # parameters
+                        self.__pop_func_and_slice_in_caller(inst)
+            # Indirect function calls
+            case bn.MediumLevelILVarSsa() | bn.MediumLevelILLoadSsa():
+                for param in inst.params:
+                    self._slice_backwards(param)
+            # Unhandled function calls
+            case _:
+                self.log.warn(
+                    self._tag,
+                    f"[{call_level:+d}] {dest_inst_info:s}: Missing call handler",
+                )
+        return
+
     def _slice_backwards(
         self,
         inst: bn.MediumLevelILInstruction,
@@ -376,377 +1165,15 @@ class MediumLevelILBackwardSlicer:
         self._call_tracker.push_inst(inst, call_params)
         match inst:
             # NOTE: Case order matters
-            case bn.MediumLevelILConstPtr(constant=constant):
-                # Ignore pointers that are in non-writable segments
-                segment = self.bv.get_segment_at(constant)
-                if segment and segment.writable:
-                    # Get instructions defining the memory version of `inst`
-                    mem_def_insts = FunctionHelper.get_ssa_memory_definitions(
-                        inst.function,
-                        inst.ssa_memory_version,
-                        self._max_memory_slice_depth,
-                    )
-                    # Iterate memory defining instructions
-                    for mem_def_inst in mem_def_insts:
-                        mem_def_inst_info = InstructionHelper.get_inst_info(
-                            mem_def_inst, False
-                        )
-                        # Check if memory defining instruction was followed before
-                        if self._call_tracker.is_in_current_mem_def_insts(mem_def_inst):
-                            self.log.debug(
-                                self._tag,
-                                f"Do not follow instruction '{mem_def_inst_info:s}' since followed before in the current call frame",
-                            )
-                            continue
-                        match mem_def_inst:
-                            # Slice calls having the same pointer as parameter
-                            case (
-                                bn.MediumLevelILCallSsa(params=params)
-                                | bn.MediumLevelILCallUntypedSsa(params=params)
-                                | bn.MediumLevelILTailcallSsa(params=params)
-                                | bn.MediumLevelILTailcallUntypedSsa(params=params)
-                            ):
-                                param_idxs: Set[int] = set()
-                                for param_idx, param_inst in enumerate(params, start=1):
-                                    match param_inst:
-                                        case bn.MediumLevelILConstPtr(
-                                            constant=constant
-                                        ) if constant == inst.constant:
-                                            param_idxs.add(param_idx)
-                                if param_idxs:
-                                    params_str = (
-                                        "parameter "
-                                        if len(param_idxs) == 1
-                                        else "parameters "
-                                    )
-                                    params_str += ", ".join(
-                                        map(str, sorted(param_idxs))
-                                    )
-                                    self.log.debug(
-                                        self._tag,
-                                        f"Follow call instruction '{mem_def_inst_info:s}' since it uses '0x{inst.constant:x}' in {params_str:s}",
-                                    )
-                                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                                    self._slice_backwards(mem_def_inst, param_idxs)
-                else:
-                    self.log.debug(
-                        self._tag,
-                        f"Do not follow pointer '0x{constant:x}' since it is in a non-writable segment",
-                    )
-            case bn.MediumLevelILLoadSsa(src=load_src_inst, size=load_src_size):
-                followed = False
-                # Get instructions defining the memory version of `inst`
-                mem_def_insts = FunctionHelper.get_ssa_memory_definitions(
-                    inst.function,
-                    inst.ssa_memory_version,
-                    self._max_memory_slice_depth,
-                )
-                # Iterate memory defining instructions
-                for mem_def_inst in mem_def_insts:
-                    mem_def_inst_info = InstructionHelper.get_inst_info(
-                        mem_def_inst, False
-                    )
-                    # Check if memory defining instruction was followed before
-                    if self._call_tracker.is_in_current_mem_def_insts(mem_def_inst):
-                        self.log.debug(
-                            self._tag,
-                            f"Do not follow instruction '{mem_def_inst_info:s}' since followed before in the current call frame",
-                        )
-                        continue
-                    match mem_def_inst:
-                        case bn.MediumLevelILStoreSsa(size=store_dest_size):
-                            # Match HLIL instructions
-                            if inst.hlil is None or mem_def_inst.hlil is None:
-                                continue
-                            hlil_load_inst = inst.hlil.ssa_form
-                            hlil_store_inst = mem_def_inst.hlil.ssa_form
-                            match (hlil_load_inst, hlil_store_inst):
-                                # Constant pointer dereferencing
-                                case (
-                                    bn.HighLevelILDerefSsa(
-                                        src=bn.HighLevelILConstPtr(
-                                            constant=load_src_addr
-                                        )
-                                    ),
-                                    bn.HighLevelILAssignMemSsa(
-                                        dest=bn.HighLevelILDerefSsa(
-                                            src=bn.HighLevelILConstPtr(
-                                                constant=store_dest_addr
-                                            )
-                                        )
-                                    ),
-                                ):
-                                    # Ensure store overlaps the load
-                                    if (
-                                        load_src_addr < store_dest_addr
-                                        or load_src_addr + load_src_size
-                                        > store_dest_addr + store_dest_size
-                                    ):
-                                        continue
-                                    self.log.debug(
-                                        self._tag,
-                                        f"Follow store instruction '{mem_def_inst_info:s}' since it overwrites the memory loaded by '{inst_info:s}'",
-                                    )
-                                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                                    self._slice_backwards(mem_def_inst)
-                                    followed = True
-                                    break
-                                # Variable dereferencing
-                                case (
-                                    bn.HighLevelILDerefSsa(
-                                        src=bn.HighLevelILVarSsa(var=load_var)
-                                    ),
-                                    bn.HighLevelILAssignMemSsa(
-                                        dest=bn.HighLevelILDerefSsa(
-                                            src=bn.HighLevelILVarSsa(var=store_var)
-                                        )
-                                    ),
-                                ):
-                                    # Ensure load from and store to the same variable
-                                    if load_var != store_var:
-                                        continue
-                                    self.log.debug(
-                                        self._tag,
-                                        f"Follow store instruction '{mem_def_inst_info:s}' since it writes the same variable ('{str(hlil_load_inst):s}') as load instruction '{inst_info:s}'",
-                                    )
-                                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                                    self._slice_backwards(mem_def_inst)
-                                    followed = True
-                                    break
-                                # Variable with offset dereferencing
-                                case (
-                                    bn.HighLevelILDerefSsa(
-                                        src=bn.HighLevelILAdd(
-                                            left=bn.HighLevelILVarSsa(var=load_var),
-                                            right=bn.HighLevelILConst(
-                                                constant=load_offset
-                                            ),
-                                        )
-                                    ),
-                                    bn.HighLevelILAssignMemSsa(
-                                        dest=bn.HighLevelILDerefSsa(
-                                            src=bn.HighLevelILAdd(
-                                                left=bn.HighLevelILVarSsa(
-                                                    var=store_var
-                                                ),
-                                                right=bn.HighLevelILConst(
-                                                    constant=store_offset
-                                                ),
-                                            )
-                                        )
-                                    ),
-                                ):
-                                    # Ensure load from and store to the same variable and offset
-                                    if (
-                                        load_var != store_var
-                                        or load_offset != store_offset
-                                    ):
-                                        continue
-                                    self.log.debug(
-                                        self._tag,
-                                        f"Follow store instruction '{mem_def_inst_info:s}' since it writes the same variable ('{str(hlil_load_inst):s}') as load instruction '{inst_info:s}'",
-                                    )
-                                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                                    self._slice_backwards(mem_def_inst)
-                                    followed = True
-                                    break
-                                # Array indexing
-                                case (
-                                    bn.HighLevelILArrayIndexSsa(
-                                        src=bn.HighLevelILVarSsa(
-                                            var=load_var,
-                                        ),
-                                        index=bn.HighLevelILConst(constant=load_index),
-                                    ),
-                                    bn.HighLevelILAssignMemSsa(
-                                        dest=bn.HighLevelILArrayIndexSsa(
-                                            src=bn.HighLevelILVarSsa(var=store_var),
-                                            index=bn.HighLevelILConst(
-                                                constant=store_index
-                                            ),
-                                        )
-                                    ),
-                                ):
-                                    # Ensure load from and store to the same array element
-                                    if (
-                                        load_var != store_var
-                                        or load_index != store_index
-                                    ):
-                                        continue
-                                    self.log.debug(
-                                        self._tag,
-                                        f"Follow store instruction '{mem_def_inst_info:s}' since it writes the same array element ('{str(hlil_load_inst):s}') as load instruction '{inst_info:s}'",
-                                    )
-                                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                                    self._slice_backwards(mem_def_inst)
-                                    followed = True
-                                    break
-                # Follow load source instruction if no specific store instruction was followed
-                if not followed:
-                    load_src_inst_info = InstructionHelper.get_inst_info(
-                        load_src_inst, False
-                    )
-                    self.log.debug(
-                        self._tag,
-                        f"Follow load source instruction '{load_src_inst_info:s}' since no specific store instruction was found",
-                    )
-                    self._slice_backwards(load_src_inst)
-            case bn.MediumLevelILLoadStructSsa(
-                src=load_src_inst, offset=load_src_offset
+            case bn.MediumLevelILConstPtr():
+                self._slice_const_ptr_mem_definitions(inst)
+            case bn.MediumLevelILLoadSsa() | bn.MediumLevelILLoadStructSsa():
+                self._slice_load_mem_definitions(inst)
+            case (
+                bn.MediumLevelILVarAliased(src=ssa_var)
+                | bn.MediumLevelILVarAliasedField(src=ssa_var)
             ):
-                followed = False
-                # Get instructions defining the memory version of `inst`
-                mem_def_insts = FunctionHelper.get_ssa_memory_definitions(
-                    inst.function,
-                    inst.ssa_memory_version,
-                    self._max_memory_slice_depth,
-                )
-                # Iterate memory defining instructions
-                for mem_def_inst in mem_def_insts:
-                    mem_def_inst_info = InstructionHelper.get_inst_info(
-                        mem_def_inst, False
-                    )
-                    # Check if memory defining instruction was followed before
-                    if self._call_tracker.is_in_current_mem_def_insts(mem_def_inst):
-                        self.log.debug(
-                            self._tag,
-                            f"Do not follow instruction '{mem_def_inst_info:s}' since followed before in the current call frame",
-                        )
-                        continue
-                    match mem_def_inst:
-                        case bn.MediumLevelILStoreSsa(size=store_dest_size):
-                            # Match HLIL instructions
-                            if inst.hlil is None or mem_def_inst.hlil is None:
-                                continue
-                            hlil_load_inst = inst.hlil.ssa_form
-                            hlil_store_inst = mem_def_inst.hlil.ssa_form
-                            match (hlil_load_inst, hlil_store_inst):
-                                # Struct field dereferencing
-                                case (
-                                    bn.HighLevelILDerefFieldSsa(
-                                        src=bn.HighLevelILVarSsa(var=load_var),
-                                        offset=load_offset,
-                                    ),
-                                    bn.HighLevelILAssignMemSsa(
-                                        dest=bn.HighLevelILDerefSsa(
-                                            src=bn.HighLevelILVarSsa(var=store_var)
-                                        )
-                                    ),
-                                ):
-                                    # Ensure load from and store to the same struct field
-                                    if load_var != store_var or load_offset != 0:
-                                        continue
-                                    self.log.debug(
-                                        self._tag,
-                                        f"Follow store struct instruction '{mem_def_inst_info:s}' since it writes the same struct member '{str(hlil_load_inst):s}' as load struct instruction '{inst_info:s}'",
-                                    )
-                                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                                    self._slice_backwards(mem_def_inst)
-                                    followed = True
-                                    break
-                        case bn.MediumLevelILStoreStructSsa(offset=store_dest_offset):
-                            # Ensure load from and store to the same struct field
-                            if load_src_offset != store_dest_offset:
-                                continue
-                            # Match HLIL instructions
-                            if inst.hlil is None or mem_def_inst.hlil is None:
-                                continue
-                            hlil_load_inst = inst.hlil.ssa_form
-                            hlil_store_inst = mem_def_inst.hlil.ssa_form
-                            match (hlil_load_inst, hlil_store_inst):
-                                # Struct field dereferencing
-                                case (
-                                    bn.HighLevelILDerefFieldSsa(
-                                        src=bn.HighLevelILVarSsa(
-                                            var=load_var,
-                                        ),
-                                        offset=load_offset,
-                                    ),
-                                    bn.HighLevelILAssignMemSsa(
-                                        dest=bn.HighLevelILDerefFieldSsa(
-                                            src=bn.HighLevelILVarSsa(
-                                                var=store_var,
-                                            ),
-                                            offset=store_offset,
-                                        )
-                                    ),
-                                ):
-                                    # Ensure load from and store to the same struct field
-                                    if (
-                                        load_var != store_var
-                                        or load_offset != store_offset
-                                    ):
-                                        continue
-                                    self.log.debug(
-                                        self._tag,
-                                        f"Follow store struct instruction '{mem_def_inst_info:s}' since it writes the same struct member '{str(hlil_load_inst):s}' as load struct instruction '{inst_info:s}'",
-                                    )
-                                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                                    self._slice_backwards(mem_def_inst)
-                                    followed = True
-                                    break
-                # Follow load source instruction if no specific store instruction was followed
-                if not followed:
-                    load_src_inst_info = InstructionHelper.get_inst_info(
-                        load_src_inst, False
-                    )
-                    self.log.debug(
-                        self._tag,
-                        f"Follow load struct source instruction '{load_src_inst_info:s}' since no specific struct store instruction was found",
-                    )
-                    self._slice_backwards(load_src_inst)
-            case bn.MediumLevelILVarAliased(src=ssa_var):
                 self._slice_ssa_var_definition(ssa_var, inst)
-            case bn.MediumLevelILVarAliasedField(offset=src_offset):
-                # Get instructions defining the memory version of `inst`
-                mem_def_insts = FunctionHelper.get_ssa_memory_definitions(
-                    inst.function,
-                    inst.ssa_memory_version,
-                    self._max_memory_slice_depth,
-                )
-                # Iterate memory defining instructions
-                for mem_def_inst in mem_def_insts:
-                    mem_def_inst_info = InstructionHelper.get_inst_info(
-                        mem_def_inst, False
-                    )
-                    # Check if memory defining instruction was followed before
-                    if self._call_tracker.is_in_current_mem_def_insts(mem_def_inst):
-                        self.log.debug(
-                            self._tag,
-                            f"Do not follow instruction '{mem_def_inst_info:s}' since followed before in the current call frame",
-                        )
-                        continue
-                    match mem_def_inst:
-                        case bn.MediumLevelILSetVarAliasedField(offset=dest_offset):
-                            # Match HLIL instructions
-                            if inst.hlil is None or mem_def_inst.hlil is None:
-                                continue
-                            hlil_src_inst = inst.hlil.ssa_form
-                            hlil_dest_inst = mem_def_inst.hlil.ssa_form
-                            match (hlil_src_inst, hlil_dest_inst):
-                                # Struct field assignment
-                                case (
-                                    bn.HighLevelILStructField(
-                                        src=bn.HighLevelILVar(var=src_var),
-                                        offset=src_offset,
-                                    ),
-                                    bn.HighLevelILAssignMemSsa(
-                                        dest=bn.HighLevelILStructField(
-                                            src=bn.HighLevelILVar(var=dest_var),
-                                            offset=dest_offset,
-                                        )
-                                    ),
-                                ):
-                                    # Ensure same struct field
-                                    if src_var != dest_var or src_offset != dest_offset:
-                                        continue
-                                    self.log.debug(
-                                        self._tag,
-                                        f"Follow instruction '{mem_def_inst_info:s}' since it writes the same field as in '{inst_info:s}'",
-                                    )
-                                    self._call_tracker.push_mem_def_inst(mem_def_inst)
-                                    self._slice_backwards(mem_def_inst)
-                                    break
             case (
                 bn.MediumLevelILAddressOf(src=var)
                 | bn.MediumLevelILAddressOfField(src=var)
@@ -768,244 +1195,12 @@ class MediumLevelILBackwardSlicer:
                 for var in inst.src:
                     self._slice_ssa_var_definition(var, inst)
             case (
-                bn.MediumLevelILCallSsa(dest=dest_inst)
-                | bn.MediumLevelILCallUntypedSsa(dest=dest_inst)
-                | bn.MediumLevelILTailcallSsa(dest=dest_inst)
-                | bn.MediumLevelILTailcallUntypedSsa(dest=dest_inst)
+                bn.MediumLevelILCallSsa()
+                | bn.MediumLevelILCallUntypedSsa()
+                | bn.MediumLevelILTailcallSsa()
+                | bn.MediumLevelILTailcallUntypedSsa()
             ):
-                inst_info = InstructionHelper.get_inst_info(inst, False)
-                dest_inst_info = InstructionHelper.get_inst_info(dest_inst, False)
-                match dest_inst:
-                    # Direct function calls
-                    case (
-                        bn.MediumLevelILConstPtr(constant=func_addr)
-                        | bn.MediumLevelILImport(constant=func_addr)
-                    ):
-                        # Get destination function and its symbol
-                        dest_func = self.bv.get_function_at(func_addr)
-                        dest_symb = dest_func.symbol if dest_func else None
-                        # Slicer cannot go into the callee (proceed with function parameters)
-                        if (
-                            not dest_func
-                            or not dest_func.mlil
-                            or not dest_func.mlil.ssa_form
-                            or not dest_symb
-                            or dest_symb.type
-                            not in [
-                                bn.SymbolType.FunctionSymbol,
-                                bn.SymbolType.LibraryFunctionSymbol,
-                            ]
-                        ):
-                            for param in inst.params:
-                                self._slice_backwards(param)
-                        # Slicer can go into the callee
-                        else:
-                            # Get callee's SSA form
-                            dest_func = dest_func.mlil.ssa_form
-                            # Iterate the callee's return instructions
-                            for ret_inst in FunctionHelper.get_mlil_return_insts(
-                                dest_func
-                            ):
-                                ret_inst_info = InstructionHelper.get_inst_info(
-                                    ret_inst, False
-                                )
-                                # Proceed slicing the relevant output parameters, if we followed the
-                                # call due to reaching them
-                                if call_params:
-                                    # Get instructions defining the memory version of `ret_inst`
-                                    mem_def_insts = (
-                                        FunctionHelper.get_ssa_memory_definitions(
-                                            dest_func,
-                                            ret_inst.ssa_memory_version,
-                                            self._max_memory_slice_depth,
-                                        )
-                                    )
-                                    # Iterate memory defining instructions
-                                    for mem_def_inst in mem_def_insts:
-                                        mem_def_inst_info = (
-                                            InstructionHelper.get_inst_info(
-                                                mem_def_inst, False
-                                            )
-                                        )
-                                        # Check if memory defining instruction was followed before
-                                        if self._call_tracker.is_in_current_mem_def_insts(
-                                            mem_def_inst
-                                        ):
-                                            self.log.debug(
-                                                self._tag,
-                                                f"Do not follow instruction '{mem_def_inst_info:s}' since followed before in the current call frame",
-                                            )
-                                            continue
-                                        # Match memory defining instruction
-                                        match mem_def_inst:
-                                            # Memory defining store instruction
-                                            case (
-                                                bn.MediumLevelILStoreSsa()
-                                                | bn.MediumLevelILStoreStructSsa()
-                                            ):
-                                                # Match HLIL instruction
-                                                if mem_def_inst.hlil is None:
-                                                    continue
-                                                hlil_mem_def_inst = (
-                                                    mem_def_inst.hlil.ssa_form
-                                                )
-                                                match hlil_mem_def_inst:
-                                                    # Memory assignment to dereferenced variable
-                                                    case bn.HighLevelILAssignMemSsa(
-                                                        dest=(
-                                                            bn.HighLevelILDerefSsa(
-                                                                src=bn.HighLevelILVarSsa(
-                                                                    var=dest_var
-                                                                )
-                                                            )
-                                                            | bn.HighLevelILDerefFieldSsa(
-                                                                src=bn.HighLevelILVarSsa(
-                                                                    var=dest_var
-                                                                )
-                                                            )
-                                                        )
-                                                    ):
-                                                        # Ensure we store a parameter variable of interest
-                                                        param_vars = list(
-                                                            dest_func.source_function.parameter_vars
-                                                        )
-                                                        if (
-                                                            dest_var.var
-                                                            not in param_vars
-                                                        ):
-                                                            continue
-                                                        param_idx = (
-                                                            param_vars.index(
-                                                                dest_var.var
-                                                            )
-                                                            + 1
-                                                        )
-                                                        if param_idx not in call_params:
-                                                            continue
-                                                        # Push function containing the memory
-                                                        # defining instruction
-                                                        recursion = self._call_tracker.push_func(
-                                                            to_inst=mem_def_inst,
-                                                            downwards=True,
-                                                            param_idx=param_idx,
-                                                        )
-                                                        # Follow the output parameter defining
-                                                        # instruction
-                                                        if not recursion:
-                                                            dest_var_info = VariableHelper.get_ssavar_info(
-                                                                dest_var
-                                                            )
-                                                            self.log.debug(
-                                                                self._tag,
-                                                                f"Follow instruction '{mem_def_inst_info:s}' of function '{dest_inst_info:s}' since it writes the output parameter variable '{dest_var_info:s}'",
-                                                            )
-                                                            self._call_tracker.push_mem_def_inst(
-                                                                mem_def_inst
-                                                            )
-                                                            self._slice_backwards(
-                                                                mem_def_inst
-                                                            )
-                                                        # Recursion detected
-                                                        else:
-                                                            self.log.debug(
-                                                                self._tag,
-                                                                f"Do not follow instruction '{mem_def_inst_info:s}' of function '{dest_inst_info:s}' since recursion detected",
-                                                            )
-                                                        # Pop function containing the memory
-                                                        # defining instruction and follow the
-                                                        # reached parameters
-                                                        self.__pop_func_and_slice_reached_params(
-                                                            inst
-                                                        )
-                                            # Memory defining call instruction
-                                            case (
-                                                bn.MediumLevelILCallSsa()
-                                                | bn.MediumLevelILCallUntypedSsa()
-                                                | bn.MediumLevelILTailcallSsa()
-                                                | bn.MediumLevelILTailcallUntypedSsa()
-                                            ):
-                                                # Get the callee's parameter instructions
-                                                mlil_param_insts = (
-                                                    FunctionHelper.get_mlil_param_insts(
-                                                        dest_func
-                                                    )
-                                                )
-                                                # Iterate the relevant output parameters
-                                                for param_idx in call_params:
-                                                    # Get callee's parameter of interest
-                                                    if (
-                                                        param_idx <= 0
-                                                        or param_idx
-                                                        > len(mlil_param_insts)
-                                                    ):
-                                                        continue
-                                                    mlil_param_inst = mlil_param_insts[
-                                                        param_idx - 1
-                                                    ]
-                                                    if mlil_param_inst is None:
-                                                        continue
-                                                    param_ssa_var = mlil_param_inst.var
-                                                    # Push function containing the memory defining
-                                                    # instruction
-                                                    recursion = (
-                                                        self._call_tracker.push_func(
-                                                            to_inst=mem_def_inst,
-                                                            downwards=True,
-                                                            param_idx=param_idx,
-                                                        )
-                                                    )
-                                                    # Follow the output parameter defining
-                                                    # instruction
-                                                    if not recursion:
-                                                        self._slice_ssa_var_mem_definition(
-                                                            param_ssa_var,
-                                                            mlil_param_inst,
-                                                            mem_def_inst,
-                                                        )
-                                                    # Recursion detected
-                                                    else:
-                                                        self.log.debug(
-                                                            self._tag,
-                                                            f"Do not follow instruction '{mem_def_inst_info:s}' of function '{dest_inst_info:s}' since recursion detected",
-                                                        )
-                                                    # Pop function containing the memory defining
-                                                    # instruction and follow the reached parameters
-                                                    self.__pop_func_and_slice_reached_params(
-                                                        inst
-                                                    )
-                                # Proceed slicing all possible return instructions, if we followed
-                                # the call due to reaching its return value
-                                else:
-                                    # Push callee and proceed slicing its return instruction (if no recursion)
-                                    recursion = self._call_tracker.push_func(
-                                        to_inst=ret_inst,
-                                        downwards=True,
-                                        param_idx=0,
-                                    )
-                                    if recursion:
-                                        self.log.debug(
-                                            self._tag,
-                                            f"Do not follow return instruction '{ret_inst_info:s}' of function '{dest_inst_info:s}' since recursion detected",
-                                        )
-                                    else:
-                                        self.log.debug(
-                                            self._tag,
-                                            f"Follow return instruction '{ret_inst_info:s}' of function '{dest_inst_info:s}'",
-                                        )
-                                        self._slice_backwards(ret_inst)
-                                    # Pop function containing the return instruction and follow the
-                                    # reached parameters
-                                    self.__pop_func_and_slice_reached_params(inst)
-                    # Indirect function calls
-                    case bn.MediumLevelILVarSsa() | bn.MediumLevelILLoadSsa():
-                        for param in inst.params:
-                            self._slice_backwards(param)
-                    # Unhandled function calls
-                    case _:
-                        self.log.warn(
-                            self._tag,
-                            f"[{call_level:+d}] {dest_inst_info:s}: Missing call handler",
-                        )
+                self._slice_call(inst, call_params)
             case (
                 bn.MediumLevelILSyscallSsa()
                 | bn.MediumLevelILSyscallUntypedSsa()

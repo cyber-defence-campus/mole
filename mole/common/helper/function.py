@@ -20,12 +20,14 @@ class FunctionHelper:
         """
         FunctionHelper.get_mlil_return_insts.cache_clear()
         FunctionHelper.get_mlil_direct_call_insts.cache_clear()
+        FunctionHelper.get_mlil_indirect_call_insts.cache_clear()
         FunctionHelper.get_mlil_param_insts.cache_clear()
         FunctionHelper.get_var_map.cache_clear()
         FunctionHelper._get_ptr_map.cache_clear()
         FunctionHelper.get_ssa_memory_definitions.cache_clear()
         FunctionHelper.get_il_code.cache_clear()
         FunctionHelper.get_pseudo_c_code.cache_clear()
+        FunctionHelper.calls.cache_clear()
         return
 
     @staticmethod
@@ -47,6 +49,8 @@ class FunctionHelper:
     ) -> List[bn.MediumLevelILInstruction]:
         """
         This method returns a list of return instructions of function `func`.
+
+        Note: The result is cached and must not be mutated.
         """
         ret_insts: List[bn.MediumLevelILInstruction] = []
         for inst in func.instructions:
@@ -67,6 +71,8 @@ class FunctionHelper:
     ]:
         """
         This method returns a set of MLIL call instructions that directly call the function `func`.
+
+        Note: The result is cached and must not be mutated.
         """
         call_insts: Set[
             bn.MediumLevelILCallSsa
@@ -92,6 +98,7 @@ class FunctionHelper:
         return call_insts
 
     @staticmethod
+    @lru_cache(maxsize=maxsize)
     def get_mlil_indirect_call_insts(
         func: bn.MediumLevelILFunction,
     ) -> Set[
@@ -103,6 +110,8 @@ class FunctionHelper:
         """
         This method returns a set of MLIL call instructions that indirectly call the function
         `func`.
+
+        Note: The result is cached and must not be mutated.
         """
         call_insts: Set[
             bn.MediumLevelILCallSsa
@@ -180,13 +189,15 @@ class FunctionHelper:
         This method returns a list of `MediumLevelILVarSsa` instructions that correspond to the
         parameters of function `func`. The order of the returned instructions corresponds to the one
         of the parameters in the function signature.
+
+        Note: The result is cached and must not be mutated.
         """
+        if func is None or func.ssa_form is None:
+            return []
+        func = func.ssa_form
+
         param_vars = list(func.source_function.parameter_vars)
         param_insts: List[bn.MediumLevelILVarSsa | None] = [None] * len(param_vars)
-
-        if func is None or func.ssa_form is None:
-            return param_insts
-        func = func.ssa_form
 
         # Find instructions corresponding to the function parameters
         def find_mlil_param_inst(
@@ -220,6 +231,8 @@ class FunctionHelper:
         This method returns a dictionary that maps a MLIL SSA variable to a set of equal MLIL SSA
         variables. Two MLIL SSA variables are considered equal if they are assigned to each other
         directly or indirectly (transitive closure).
+
+        Note: The result is cached and must not be mutated.
         """
 
         # Find MLIL variable assignments
@@ -295,19 +308,13 @@ class FunctionHelper:
                                 else None
                             )
                             return dest_ssa_var, ptr_inst
-                        # `var_p = var_p'`
-                        case bn.MediumLevelILVarAliased():
+                        # `var_p = var_p'` (with `var_p'` an aliased pointer variable)
+                        case bn.MediumLevelILVarAliased(
+                            src=bn.SSAVariable(var=src_var)
+                        ) if isinstance(src_var.type, bn.PointerType):
                             ptr_inst = (
                                 src_inst.hlil
                                 if isinstance(src_inst.hlil, bn.HighLevelILVar)
-                                else None
-                            )
-                            return dest_ssa_var, ptr_inst
-                        # `var_p = sx(var_p')`
-                        case bn.MediumLevelILSx(src=bn.MediumLevelILVarAliased()):
-                            ptr_inst = (
-                                src_inst.src.hlil
-                                if isinstance(src_inst.src.hlil, bn.HighLevelILVar)
                                 else None
                             )
                             return dest_ssa_var, ptr_inst
@@ -472,6 +479,8 @@ class FunctionHelper:
         Function parameters known to be pointers can be specified in `param_idxs` (set of parameter
         indices). A dictionary is returned, where keys are MLIL SSA variables corresponding to
         pointers. The values are the corresponding HLIL_VAR/HLIL_ADDRESS_OF together with an offset.
+
+        Note: The result is cached and must not be mutated.
         """
         # Get the function in SSA form
         if func is None or func.ssa_form is None:
@@ -493,6 +502,8 @@ class FunctionHelper:
         This method returns a list of all instructions within `func` that define the memory with
         version `memory_version` (using breadth-first search). A memory defining instruction is an
         instruction that creates a new memory version.
+
+        Note: The result is cached and must not be mutated.
         """
         if func is None:
             return []
@@ -584,3 +595,23 @@ class FunctionHelper:
         for code_line in func.pseudo_c_if_available.get_linear_lines(func.hlil.root):
             code_lines.append(f"0x{code_line.address:x}: {str(code_line):s}")
         return "\n".join(code_lines)
+
+    @staticmethod
+    @lru_cache(maxsize=maxsize)
+    def calls(f1: bn.Function, f2: bn.Function, max_depth: int | None = None) -> bool:
+        """
+        Return True if `f1` calls `f2` directly or transitively.
+        """
+        visited = {f1.start}
+        queue = deque([(f1, 0)])
+        while queue:
+            func, depth = queue.popleft()
+            if max_depth is not None and depth >= max_depth:
+                continue
+            for callee in func.callees:
+                if callee.start == f2.start:
+                    return True
+                if callee.start not in visited:
+                    visited.add(callee.start)
+                    queue.append((callee, depth + 1))
+        return False

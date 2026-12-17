@@ -2,7 +2,7 @@ from __future__ import annotations
 from mole.common.helper.function import FunctionHelper
 from mole.common.helper.instruction import InstructionHelper
 from mole.core.graph import MediumLevelILFunctionGraph, MediumLevelILInstructionGraph
-from typing import cast, List, Set
+from typing import cast, List, Set, Tuple
 import binaryninja as bn
 import networkx as nx
 
@@ -16,6 +16,11 @@ class MediumLevelILCallFrame:
         self.func = func
         # Set of parameter indices that should be sliced when going back to the caller
         self.hit_param_idxs: Set[int] = set()
+        # List of load instructions whose loaded memory is not defined on all paths within the
+        # current function and should be followed further when going back to the caller
+        self.hit_load_insts: List[
+            bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa
+        ] = []
         # Set of parameter indices known to be output parameters
         self.out_param_idxs: Set[int] = set()
         self.inst_stack: List[bn.MediumLevelILInstruction] = []
@@ -106,6 +111,7 @@ class MediumLevelILCallTracker:
         to_inst: bn.MediumLevelILInstruction,
         downwards: bool = True,
         param_idx: int = 0,
+        call: bool = True,
     ) -> bool:
         """
         This method creates a new call frame with the function `to_inst.function` and pushes it to
@@ -114,7 +120,9 @@ class MediumLevelILCallTracker:
         caller. When traversing down the call graph (`downwards==True`), `param_idx` indicates the
         callee's output parameter that was followed, or `0` if the traversal followed a return
         instruction. When traversing up the call graph (`downwards==False`), `param_idx` indicates
-        which parameter of the caller is relevant (marked in the graph). The function returns `True`
+        which parameter of the caller is relevant (marked in the graph). `call` indicates whether
+        the edge in the graph is an actual call (`False` e.g. for a function writing loaded memory
+        that is not called by the function of the current call frame). The function returns `True`
         in case of recursion, `False` otherwise.
         """
         # Get the `to_inst`'s function
@@ -140,6 +148,7 @@ class MediumLevelILCallTracker:
                         func,
                         downwards=downwards,
                         param_idx=param_idx,
+                        call=call,
                     )
                     if param_idx > 0:
                         new_call_frame.out_param_idxs.add(param_idx)
@@ -150,15 +159,19 @@ class MediumLevelILCallTracker:
                         callee_frame.func,
                         downwards=downwards,
                         param_idx=param_idx,
+                        call=call,
                     )
             else:
                 self._call_graph.add_node(func)
         return recursion
 
-    def pop_func(self) -> Set[int]:
+    def pop_func(
+        self,
+    ) -> Tuple[Set[int], List[bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa]]:
         """
         This method pops the top call frame from the call stack and returns a set of parameter
-        indices (`hit_param_idxs`) that should be sliced further.
+        indices (`hit_param_idxs`) and a list of load instructions (`hit_load_insts`) that should be
+        sliced further.
         """
         if self._call_stack:
             # Pop old call frame and get its last instruction
@@ -189,9 +202,9 @@ class MediumLevelILCallTracker:
                 MediumLevelILInstructionGraph,
                 nx.compose(self._inst_graph, old_inst_graph),
             )
-            # Return indices of parameters to be sliced further
-            return old_call_frame.hit_param_idxs
-        return set()
+            # Return indices of parameters and load instructions to be sliced further
+            return old_call_frame.hit_param_idxs, old_call_frame.hit_load_insts
+        return set(), []
 
     def push_inst(
         self, inst: bn.MediumLevelILInstruction, call_params: Set[int] = set()
@@ -248,6 +261,18 @@ class MediumLevelILCallTracker:
             self._call_stack[-1].hit_param_idxs.add(param_idx)
         return
 
+    def add_hit_load_inst(
+        self, inst: bn.MediumLevelILLoadSsa | bn.MediumLevelILLoadStructSsa
+    ) -> None:
+        """
+        This method adds the given load instruction `inst` to the `hit_load_insts` list of the
+        current call frame. `hit_load_insts` is the list of load instructions whose memory should be
+        sliced further when returning back to the caller of the current function.
+        """
+        if self._call_stack and inst not in self._call_stack[-1].hit_load_insts:
+            self._call_stack[-1].hit_load_insts.append(inst)
+        return
+
     def print_call_stack(self) -> None:
         """
         This method prints the call stack (for debugging).
@@ -275,6 +300,8 @@ class MediumLevelILCallTracker:
                     follow = f"Followed param {attrs['param_idx']:d} upwards"
                 else:
                     follow = "Followed all possible params upwards"
+            if not attrs.get("call", True):
+                follow += " (no call)"
             print(
                 f"[{caller_level:+d}] {caller_info} -- '{follow:s}' -> [{callee_level:+d}] {callee_info}"
             )
@@ -289,6 +316,10 @@ class MediumLevelILCallTracker:
             out_params = ", ".join(str(i) for i in sorted(call_frame.out_param_idxs))
             print(f"[{call_level:d}] {str(call_frame):s}")
             print(f"Hit params: {hit_params:s}")
+            print("Hit loads:")
+            for inst in call_frame.hit_load_insts:
+                inst_info = InstructionHelper.get_inst_info(inst, False)
+                print(f"  - {inst_info:s}")
             print(f"Out params: {out_params:s}")
             print("Inst stack:")
             for inst in call_frame.inst_stack:
